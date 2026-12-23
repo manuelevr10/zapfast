@@ -506,6 +506,8 @@ pub struct UnreadRow {
 }
 
 pub struct App {
+    /// What [`crate::agent`] may see, when it is listening.
+    pub agent: Option<crate::agent::Shared>,
     pub dirs: AppDirs,
     pub settings: Settings,
     /// Writes settings and the account roster on a thread of its own, so
@@ -1932,6 +1934,7 @@ impl App {
             notifications: Default::default(),
             badge: None,
             app_lock,
+            agent: None,
             announcer: Default::default(),
             announced_offline: false,
             announced_connecting: false,
@@ -11617,6 +11620,7 @@ impl App {
             self.window_focused = false;
         }
         self.tick_app_lock(ctx);
+        self.publish_agent_state();
         // Nobody sees a viewfinder without a window, and its photo is for
         // the chat it was opened in: leaving either, however, ends the camera.
         if self.window_hidden || self.camera_target() != self.camera_chat {
@@ -11727,6 +11731,30 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Tells [`crate::agent`] which accounts are open to it and whether the
+    /// app is locked.
+    fn publish_agent_state(&self) {
+        let Some(shared) = &self.agent else { return };
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|account| crate::agent::AccountInfo {
+                id: account.id.0.clone(),
+                label: account
+                    .me_name
+                    .clone()
+                    .or_else(|| account.me.clone())
+                    .unwrap_or_else(|| account.id.0.clone()),
+                archive: account.dirs.archive_db(),
+                enabled: account.settings.agent_access,
+            })
+            .collect();
+        *shared.lock().unwrap_or_else(|p| p.into_inner()) = crate::agent::State {
+            locked: self.app_lock.is_locked(),
+            accounts,
+        };
     }
 
     /// Collects a finished password check, and locks once ZapFast has gone

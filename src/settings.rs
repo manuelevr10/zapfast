@@ -854,6 +854,9 @@ pub struct AccountSettings {
     /// The chip the Calls page last showed, as
     /// [`crate::model::CallFilter::key`] writes it; `None` shows every call.
     pub call_filter: Option<String>,
+    /// Whether programs on this computer may read this account's chats
+    /// through [`crate::agent`]. Off unless the owner turns it on.
+    pub agent_access: bool,
 }
 
 impl Default for AccountSettings {
@@ -870,6 +873,7 @@ impl Default for AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            agent_access: false,
         }
     }
 }
@@ -888,6 +892,7 @@ impl AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            agent_access: false,
         }
     }
 

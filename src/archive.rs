@@ -653,6 +653,16 @@ impl Archive {
         Ok(Self::prepare(encryption::open(path, key)?)?)
     }
 
+    /// Opens an existing archive without creating, migrating or writing it,
+    /// for the agent access in [`crate::agent`].
+    pub fn open_read_only(path: &Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(path.is_file(), "There is no message archive yet");
+        let key = encryption::key_for(path)?;
+        let connection = encryption::read_only(path, &key)?;
+        register_search_key(&connection)?;
+        Ok(Self { connection })
+    }
+
     /// An encrypted archive with a fixture key, for tests and benchmarks that
     /// must write what a real one writes.
     #[cfg(test)]

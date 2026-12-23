@@ -4123,3 +4123,9 @@ msgstr "Intro envía"
 
 #~ msgid "Next pinned message"
 #~ msgstr "Siguiente mensaje fijado"
+
+msgid "Let AI agents read this account"
+msgstr "Permitir que agentes de IA lean esta cuenta"
+
+msgid "Programs on this computer can read its chats while ZapFast is open."
+msgstr "Los programas de este equipo pueden leer sus chats mientras ZapFast está abierto."

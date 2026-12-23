@@ -361,6 +361,13 @@ fn run() -> eframe::Result<()> {
     }
     let demo_persistence = demo.then(|| dirs.state.join("window.ron"));
 
+    let agent = if demo {
+        None
+    } else {
+        zapfast::agent::start(&dirs.runtime, dirs.state.join("agent.log"))
+            .inspect_err(|error| log::warn!("agent access is unavailable: {error}"))
+            .ok()
+    };
     #[allow(unused_mut)]
     let mut app = if demo {
         app::App::headless(dirs, settings).0
@@ -371,6 +378,7 @@ fn run() -> eframe::Result<()> {
     if cli.verbose {
         app.update_arguments.push("--verbose".into());
     }
+    app.agent = agent;
     if let Some(error) = launch.error {
         app.toast_error(error);
     }

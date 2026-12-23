@@ -624,6 +624,14 @@ fn sections(app: &App) -> Vec<Section> {
         "",
         |settings| &mut settings.send_typing,
     );
+    privacy.account_toggle(
+        translated(locale, "Let AI agents read this account"),
+        translated(
+            locale,
+            "Programs on this computer can read its chats while ZapFast is open.",
+        ),
+        |settings| &mut settings.agent_access,
+    );
     app_lock_rows(app, &mut privacy);
     privacy.row(
         translated(locale, "Blocked contacts"),
