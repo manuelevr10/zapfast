@@ -30,4 +30,5 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Test agent access
-        run: cargo test --locked --target x86_64-pc-windows-msvc --lib agent::
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --lib agent::
