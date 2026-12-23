@@ -40,6 +40,24 @@ fn tools() -> Value {
             json!({"account": s, "query": s, "limit": n}),
             &["account", "query"]
         ),
+        tool(
+            "draft_message",
+            "Deja un borrador en el chat, sin enviarlo",
+            json!({"account": s, "chat": s, "text": s}),
+            &["account", "chat", "text"]
+        ),
+        tool(
+            "send_message",
+            "Envía texto, o responde a un mensaje con reply_to (su id). El usuario debe permitirlo en la ventana de ZapFast",
+            json!({"account": s, "chat": s, "text": s, "reply_to": s}),
+            &["account", "chat", "text"]
+        ),
+        tool(
+            "react",
+            "Reacciona a un mensaje con un emoji; vacío quita la reacción. El usuario debe permitirlo en ZapFast",
+            json!({"account": s, "chat": s, "message": s, "emoji": s}),
+            &["account", "chat", "message", "emoji"]
+        ),
     ])
 }
 

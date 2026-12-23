@@ -4129,3 +4129,24 @@ msgstr "Permitir que agentes de IA lean esta cuenta"
 
 msgid "Programs on this computer can read its chats while ZapFast is open."
 msgstr "Los programas de este equipo pueden leer sus chats mientras ZapFast está abierto."
+
+msgid "An AI agent wants to send a message"
+msgstr "Un agente de IA quiere enviar un mensaje"
+
+msgid "An AI agent wants to react to a message"
+msgstr "Un agente de IA quiere reaccionar a un mensaje"
+
+msgid "Remove the reaction"
+msgstr "Quitar la reacción"
+
+msgid "Allow"
+msgstr "Permitir"
+
+msgid "Deny"
+msgstr "Denegar"
+
+msgid "From"
+msgstr "Desde"
+
+msgid "To"
+msgstr "Para"

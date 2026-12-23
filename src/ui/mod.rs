@@ -1,6 +1,7 @@
 //! Window layout: panels, overlays, keyboard shortcuts.
 
 pub mod accounts;
+mod agent;
 mod attachment_preview;
 mod blocking;
 pub mod call;
@@ -99,6 +100,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         dialogs::show(app, ctx);
         overlay::finish(ctx);
         update::show(app, ctx);
+        agent::show(app, ctx);
         toasts(app, ctx);
         focus_ring(app, ctx);
         announce(app, ctx);
@@ -130,6 +132,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     image_editor::show(app, ctx);
     viewfinder::show(app, ctx);
     overlay::finish(ctx);
+    agent::show(app, ctx);
     drop_target(app, ctx);
     toasts(app, ctx);
     focus_ring(app, ctx);

@@ -508,6 +508,8 @@ pub struct UnreadRow {
 pub struct App {
     /// What [`crate::agent`] may see, when it is listening.
     pub agent: Option<crate::agent::Shared>,
+    /// An agent's change waiting for the owner's answer.
+    pub agent_pending: Option<crate::agent::Job>,
     pub dirs: AppDirs,
     pub settings: Settings,
     /// Writes settings and the account roster on a thread of its own, so
@@ -1935,6 +1937,7 @@ impl App {
             badge: None,
             app_lock,
             agent: None,
+            agent_pending: None,
             announcer: Default::default(),
             announced_offline: false,
             announced_connecting: false,
@@ -11621,6 +11624,7 @@ impl App {
         }
         self.tick_app_lock(ctx);
         self.publish_agent_state();
+        self.poll_agent(ctx);
         // Nobody sees a viewfinder without a window, and its photo is for
         // the chat it was opened in: leaving either, however, ends the camera.
         if self.window_hidden || self.camera_target() != self.camera_chat {
@@ -11740,21 +11744,156 @@ impl App {
         let accounts = self
             .accounts
             .iter()
-            .map(|account| crate::agent::AccountInfo {
-                id: account.id.0.clone(),
-                label: account
-                    .me_name
-                    .clone()
-                    .or_else(|| account.me.clone())
-                    .unwrap_or_else(|| account.id.0.clone()),
-                archive: account.dirs.archive_db(),
-                enabled: account.settings.agent_access,
+            .map(|account| {
+                // Two accounts often share a name; the number tells them apart.
+                let number = account
+                    .me
+                    .as_deref()
+                    .and_then(|me| me.split(['@', ':']).next())
+                    .map(|number| format!("+{number}"));
+                let label = match (account.me_name.clone(), number) {
+                    (Some(name), Some(number)) => format!("{name} ({number})"),
+                    (Some(name), None) => name,
+                    (None, Some(number)) => number,
+                    (None, None) => account.id.0.clone(),
+                };
+                crate::agent::AccountInfo {
+                    id: account.id.0.clone(),
+                    label,
+                    archive: account.dirs.archive_db(),
+                    enabled: account.settings.agent_access,
+                    connected: account.link.is_connected(),
+                }
             })
             .collect();
-        *shared.lock().unwrap_or_else(|p| p.into_inner()) = crate::agent::State {
+        shared.publish(crate::agent::State {
             locked: self.app_lock.is_locked(),
             accounts,
+        });
+    }
+
+    /// Whether the job's account is still open to agents and the app unlocked.
+    fn agent_may(&self, job: &crate::agent::Job) -> bool {
+        !self.app_lock.is_locked()
+            && self
+                .accounts
+                .iter()
+                .any(|a| a.id.0 == job.account && a.settings.agent_access)
+    }
+
+    /// Takes what the agent server queued: drafts at once, anything else to
+    /// the confirmation window, which is brought forward.
+    fn poll_agent(&mut self, ctx: &egui::Context) {
+        let Some(shared) = self.agent.clone() else {
+            return;
         };
+        if let Some(job) = &self.agent_pending {
+            if Instant::now() >= job.deadline || !self.agent_may(job) {
+                self.agent_pending = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        while let Some(job) = shared.next_job() {
+            if Instant::now() >= job.deadline || !self.agent_may(&job) {
+                let _ = job.reply.send(Err("No se hizo nada".into()));
+            } else if job.change.asks() {
+                self.agent_pending = Some(job);
+                self.actions.push(Action::ShowWindow);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+                ctx.request_repaint_after(Duration::from_secs(1));
+            } else {
+                let result = self.agent_draft(&job);
+                let _ = job.reply.send(result);
+            }
+        }
+    }
+
+    /// Leaves an agent's text in the chat's composer without replacing text
+    /// already there.
+    fn agent_draft(&mut self, job: &crate::agent::Job) -> Result<String, String> {
+        let crate::agent::Change::Draft { text } = &job.change else {
+            return Err("No es un borrador".into());
+        };
+        let index = self
+            .accounts
+            .iter()
+            .position(|a| a.id.0 == job.account)
+            .ok_or("La cuenta ya no existe")?;
+        let open = index == self.active
+            && self.accounts[index].open_chat.as_deref() == Some(job.chat.as_str());
+        let taken = if open {
+            !self.composer.trim().is_empty() || self.editing.is_some()
+        } else {
+            self.accounts[index].drafts.contains_key(&job.chat)
+        };
+        if taken {
+            return Err("Ese chat ya tiene un borrador; no lo reemplazo".into());
+        }
+        if open {
+            self.composer = text.clone();
+        } else {
+            self.accounts[index]
+                .drafts
+                .insert(job.chat.clone(), text.clone());
+        }
+        self.accounts[index].backend.send(Command::SaveDraft {
+            chat: job.chat.clone(),
+            text: text.clone(),
+        });
+        Ok("Borrador guardado en ZapFast; no se envió".into())
+    }
+
+    /// The owner's answer to the confirmation window.
+    pub fn answer_agent(&mut self, allow: bool) {
+        let Some(job) = self.agent_pending.take() else {
+            return;
+        };
+        let result = if !allow {
+            Err("Denegado por el usuario en ZapFast".to_string())
+        } else if Instant::now() >= job.deadline || !self.agent_may(&job) {
+            Err("La petición venció; no se hizo nada".to_string())
+        } else {
+            self.run_agent_change(&job)
+        };
+        let _ = job.reply.send(result);
+    }
+
+    fn run_agent_change(&mut self, job: &crate::agent::Job) -> Result<String, String> {
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == job.account)
+            .ok_or("La cuenta ya no existe")?;
+        if !account.link.is_connected() {
+            return Err("La cuenta no está conectada a WhatsApp".into());
+        }
+        let chat = job.chat.clone();
+        match &job.change {
+            crate::agent::Change::Send { text, reply_to } => {
+                account.backend.send(Command::SendText {
+                    chat,
+                    text: text.clone(),
+                    quoting: reply_to
+                        .as_ref()
+                        .map(|(id, _)| crate::model::ReplyTarget::from(id.as_str())),
+                    mentions: Vec::new(),
+                    preview: None,
+                });
+                Ok("Permitido: ZapFast lo está enviando".into())
+            }
+            crate::agent::Change::React { message, emoji, .. } => {
+                account.backend.send(Command::React {
+                    chat,
+                    message: message.clone(),
+                    emoji: emoji.clone(),
+                });
+                Ok("Permitido: reacción enviada".into())
+            }
+            crate::agent::Change::Draft { .. } => Err("Un borrador no se envía".into()),
+        }
     }
 
     /// Collects a finished password check, and locks once ZapFast has gone

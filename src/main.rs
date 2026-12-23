@@ -364,9 +364,14 @@ fn run() -> eframe::Result<()> {
     let agent = if demo {
         None
     } else {
-        zapfast::agent::start(&dirs.runtime, dirs.state.join("agent.log"))
-            .inspect_err(|error| log::warn!("agent access is unavailable: {error}"))
-            .ok()
+        let waker = waker.clone();
+        zapfast::agent::start(
+            &dirs.runtime,
+            dirs.state.join("agent.log"),
+            std::sync::Arc::new(move || waker.wake()),
+        )
+        .inspect_err(|error| log::warn!("agent access is unavailable: {error}"))
+        .ok()
     };
     #[allow(unused_mut)]
     let mut app = if demo {

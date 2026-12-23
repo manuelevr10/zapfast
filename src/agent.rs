@@ -1,24 +1,34 @@
-//! Read-only access for an agent on this computer (MCP).
+//! Access for an agent on this computer (MCP).
 //!
 //! A loopback server with a new token on every start. It reads the archive of
 //! the accounts whose owner turned access on, refuses while ZapFast is locked,
-//! and never shows locked chats.
+//! and never shows locked chats. Anything others can see is handed to the app
+//! as a [`Job`] and waits for the owner to allow it in ZapFast's window.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::archive::Archive;
-use crate::model::{Content, Message};
+use crate::model::{ChatKind, Content, Message};
 
 /// Where the running copy leaves its port and token.
 pub const ENDPOINT: &str = "agent.json";
-const MAX_REQUEST: u64 = 8 * 1024;
+const MAX_REQUEST: u64 = 32 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the owner has to answer the confirmation window.
+pub const CONFIRM_TIME: Duration = Duration::from_secs(120);
+/// The longest message an agent may write, in characters.
+const MAX_TEXT: usize = 4000;
+/// Sends and reactions accepted in any minute.
+const PER_MINUTE: usize = 5;
 
 #[derive(Clone, Debug)]
 pub struct AccountInfo {
@@ -26,6 +36,7 @@ pub struct AccountInfo {
     pub label: String,
     pub archive: PathBuf,
     pub enabled: bool,
+    pub connected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -44,7 +55,79 @@ impl Default for State {
     }
 }
 
-pub type Shared = Arc<Mutex<State>>;
+/// What the server and the app's window share.
+#[derive(Default)]
+pub struct Hub {
+    state: Mutex<State>,
+    jobs: Mutex<VecDeque<Job>>,
+    recent: Mutex<Vec<Instant>>,
+    /// Set while one confirmation waits, so there is never a second.
+    asking: AtomicBool,
+}
+
+pub type Shared = Arc<Hub>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Hub {
+    pub fn publish(&self, state: State) {
+        *lock(&self.state) = state;
+    }
+
+    pub fn next_job(&self) -> Option<Job> {
+        lock(&self.jobs).pop_front()
+    }
+
+    /// Counts one send, unless the last minute already has its share.
+    fn count_send(&self, now: Instant) -> bool {
+        let mut recent = lock(&self.recent);
+        recent.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+        let room = recent.len() < PER_MINUTE;
+        if room {
+            recent.push(now);
+        }
+        room
+    }
+}
+
+/// What an agent asks the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Leave text in the composer. Nothing is sent, so nothing is asked.
+    Draft { text: String },
+    Send {
+        text: String,
+        /// The message replied to: its id and what it says.
+        reply_to: Option<(String, String)>,
+    },
+    /// An empty emoji takes the reaction back.
+    React {
+        message: String,
+        quoted: String,
+        emoji: String,
+    },
+}
+
+impl Change {
+    /// Whether the owner must allow it first.
+    pub fn asks(&self) -> bool {
+        !matches!(self, Self::Draft { .. })
+    }
+}
+
+#[derive(Debug)]
+pub struct Job {
+    pub account: String,
+    pub account_label: String,
+    pub chat: String,
+    pub chat_name: String,
+    pub change: Change,
+    /// After this the request has been answered and must not run.
+    pub deadline: Instant,
+    pub reply: Sender<Result<String, String>>,
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ChatRow {
@@ -56,6 +139,8 @@ pub struct ChatRow {
     pub archived: bool,
     #[serde(skip)]
     pub locked: bool,
+    /// Whether messages can be posted there.
+    pub writable: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -72,6 +157,7 @@ pub trait Source {
     fn chats(&self) -> Result<Vec<ChatRow>, String>;
     fn messages(&self, chat: &str, limit: usize) -> Result<Vec<MessageRow>, String>;
     fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageRow>, String>;
+    fn message(&self, chat: &str, id: &str) -> Result<Option<MessageRow>, String>;
 }
 
 pub type Open<'a> = dyn Fn(&Path) -> Result<Box<dyn Source>, String> + 'a;
@@ -89,7 +175,149 @@ fn text<'a>(request: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Falta '{key}'"))
 }
 
-/// Answers one request. Only the read operations named here exist.
+const NOT_AVAILABLE: &str =
+    "Cuenta no disponible. Actívala en ZapFast, en Ajustes: 'Let AI agents read this account'";
+
+fn is_change(op: &str) -> bool {
+    matches!(op, "draft_message" | "send_message" | "react")
+}
+
+/// Checks a request that changes something and names what would happen.
+fn prepare(
+    state: &State,
+    request: &Value,
+    open: &Open,
+) -> Result<(AccountInfo, ChatRow, Change), String> {
+    if state.locked {
+        return Err("ZapFast está bloqueado".into());
+    }
+    let op = text(request, "op")?;
+    let id = text(request, "account")?;
+    let account = state
+        .accounts
+        .iter()
+        .find(|a| a.enabled && a.id == id)
+        .ok_or(NOT_AVAILABLE)?;
+    let source = open(&account.archive)?;
+    let chat_id = text(request, "chat")?;
+    let chat = source
+        .chats()?
+        .into_iter()
+        .find(|c| c.id == chat_id && !c.locked)
+        .ok_or("Chat no disponible")?;
+    if !chat.writable {
+        return Err("En ese chat no se puede escribir".into());
+    }
+    let written = || -> Result<String, String> {
+        let written = text(request, "text")?.trim().to_owned();
+        if written.is_empty() {
+            return Err("El texto está vacío".into());
+        }
+        if written.chars().count() > MAX_TEXT {
+            return Err(format!("El texto supera los {MAX_TEXT} caracteres"));
+        }
+        Ok(written)
+    };
+    let quoted = |id: &str| -> Result<String, String> {
+        let message = source
+            .message(chat_id, id)?
+            .ok_or("Ese mensaje no está en el chat")?;
+        Ok(message.text.chars().take(200).collect())
+    };
+    let change = match op {
+        "draft_message" => Change::Draft { text: written()? },
+        "send_message" => Change::Send {
+            text: written()?,
+            reply_to: match request["reply_to"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => Some((id.to_owned(), quoted(id)?)),
+                None => None,
+            },
+        },
+        "react" => {
+            let message = text(request, "message")?;
+            let emoji = request["emoji"].as_str().ok_or("Falta 'emoji'")?;
+            if emoji.chars().count() > 8 || emoji.chars().any(|c| c.is_ascii_alphanumeric()) {
+                return Err("'emoji' debe ser un solo emoji".into());
+            }
+            Change::React {
+                message: message.to_owned(),
+                quoted: quoted(message)?,
+                emoji: emoji.to_owned(),
+            }
+        }
+        _ => return Err(format!("Operación no permitida: {op}")),
+    };
+    if change.asks() && !account.connected {
+        return Err("La cuenta no está conectada a WhatsApp".into());
+    }
+    Ok((account.clone(), chat, change))
+}
+
+/// Hands a change to the app and waits for its answer.
+fn change(
+    hub: &Hub,
+    request: &Value,
+    open: &Open,
+    wake: &dyn Fn(),
+    patience: Duration,
+) -> Result<Value, String> {
+    let state = lock(&hub.state).clone();
+    let (account, chat, change) = prepare(&state, request, open)?;
+    let asks = change.asks();
+    if asks && hub.asking.swap(true, Ordering::SeqCst) {
+        return Err("Ya hay una confirmación esperando en ZapFast".into());
+    }
+    let result = (|| -> Result<Value, String> {
+        if asks && !hub.count_send(Instant::now()) {
+            return Err(format!("Límite de {PER_MINUTE} envíos por minuto"));
+        }
+        let (reply, answer) = channel();
+        let patience = if asks { patience } else { TIMEOUT / 2 };
+        lock(&hub.jobs).push_back(Job {
+            account: account.id,
+            account_label: account.label,
+            chat: chat.id,
+            chat_name: chat.name,
+            change,
+            deadline: Instant::now() + patience,
+            reply,
+        });
+        wake();
+        // A little longer than the job lives, so an answer given in time is
+        // never reported as missing.
+        answer
+            .recv_timeout(patience + Duration::from_secs(2))
+            .map_err(|_| "Sin respuesta en ZapFast; no se hizo nada".to_string())?
+            .map(Value::String)
+    })();
+    if asks {
+        hub.asking.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
+/// `text` with the characters a reader cannot see written out, so the
+/// confirmation shows everything that would be sent.
+pub fn reveal(text: &str) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n')
+            || matches!(c,
+                '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200E}' | '\u{200F}'
+                | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}')
+    };
+    text.chars()
+        .map(|c| {
+            if hidden(c) {
+                format!("[U+{:04X}]", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Answers one read request. Only the operations named here exist.
 pub fn handle(state: &State, request: &Value, open: &Open) -> Result<Value, String> {
     if state.locked {
         return Err("ZapFast está bloqueado".into());
@@ -112,9 +340,7 @@ pub fn handle(state: &State, request: &Value, open: &Open) -> Result<Value, Stri
         .accounts
         .iter()
         .find(|a| a.enabled && a.id == id)
-        .ok_or(
-            "Cuenta no disponible. Actívala en ZapFast, en Ajustes: 'Let AI agents read this account'",
-        )?;
+        .ok_or(NOT_AVAILABLE)?;
     let source = open(&account.archive)?;
     let chats = source.chats()?;
     let visible = |chat: &str| chats.iter().any(|c| c.id == chat && !c.locked);
@@ -180,6 +406,7 @@ impl Source for Archive {
         Ok(chats
             .into_iter()
             .map(|c| ChatRow {
+                writable: !c.read_only && !c.left && c.kind != ChatKind::Broadcast,
                 kind: format!("{:?}", c.kind).to_lowercase(),
                 id: c.id,
                 name: c.name,
@@ -199,6 +426,11 @@ impl Source for Archive {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageRow>, String> {
         let found = Archive::search_messages(self, query, limit).map_err(|e| e.to_string())?;
         Ok(found.into_iter().map(row).collect())
+    }
+
+    fn message(&self, chat: &str, id: &str) -> Result<Option<MessageRow>, String> {
+        let found = Archive::message(self, chat, id).map_err(|e| e.to_string())?;
+        Ok(found.map(row))
     }
 }
 
@@ -244,15 +476,29 @@ fn record(log: &Path, request: &Value, ok: bool) {
     }
 }
 
-fn serve(mut stream: TcpStream, secret: &str, shared: &Shared, log: &Path) -> std::io::Result<()> {
+pub type Opener = fn(&Path) -> Result<Box<dyn Source>, String>;
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn serve(
+    mut stream: TcpStream,
+    secret: &str,
+    hub: &Hub,
+    log: &Path,
+    open: Opener,
+    wake: &Wake,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut line = String::new();
     BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line)?;
     let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
     let result = if request["token"].as_str() == Some(secret) {
-        let state = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let result = handle(&state, &request, &open_archive);
+        let result = if request["op"].as_str().is_some_and(is_change) {
+            change(hub, &request, &open, wake.as_ref(), CONFIRM_TIME)
+        } else {
+            let state = lock(&hub.state).clone();
+            handle(&state, &request, &open)
+        };
         record(log, &request, result.is_ok());
         result
     } else {
@@ -266,25 +512,35 @@ fn serve(mut stream: TcpStream, secret: &str, shared: &Shared, log: &Path) -> st
 }
 
 /// Starts listening and leaves the endpoint in the private runtime folder.
-/// The app keeps the returned state current.
-pub fn start(runtime: &Path, log: PathBuf) -> std::io::Result<Shared> {
+/// The app keeps the hub's state current and runs its jobs; `wake` asks it
+/// for a frame.
+pub fn start(runtime: &Path, log: PathBuf, wake: Wake) -> std::io::Result<Shared> {
+    listen(runtime, log, wake, open_archive)
+}
+
+fn listen(runtime: &Path, log: PathBuf, wake: Wake, open: Opener) -> std::io::Result<Shared> {
     std::fs::create_dir_all(runtime)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    let secret = token()?;
+    let secret: Arc<str> = token()?.into();
     std::fs::write(
         runtime.join(ENDPOINT),
-        json!({"port": port, "token": secret}).to_string(),
+        json!({"port": port, "token": &*secret}).to_string(),
     )?;
     let shared = Shared::default();
-    let published = shared.clone();
+    let hub = shared.clone();
     std::thread::Builder::new()
         .name("agent".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                if let Err(error) = serve(stream, &secret, &published, &log) {
-                    log::warn!("agent: {error}");
-                }
+                let (secret, hub, log, wake) =
+                    (secret.clone(), hub.clone(), log.clone(), wake.clone());
+                // A confirmation takes minutes; reads go on meanwhile.
+                std::thread::spawn(move || {
+                    if let Err(error) = serve(stream, &secret, &hub, &log, open, &wake) {
+                        log::warn!("agent: {error}");
+                    }
+                });
             }
         })?;
     Ok(shared)
@@ -293,7 +549,12 @@ pub fn start(runtime: &Path, log: PathBuf) -> std::io::Result<Shared> {
 fn exchange(port: u16, request: &Value) -> Result<Value, String> {
     let closed = |_: std::io::Error| "Abre ZapFast".to_string();
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(closed)?;
-    stream.set_read_timeout(Some(TIMEOUT)).map_err(closed)?;
+    let patience = if request["op"].as_str().is_some_and(is_change) {
+        CONFIRM_TIME + TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    stream.set_read_timeout(Some(patience)).map_err(closed)?;
     writeln!(stream, "{request}").map_err(closed)?;
     let mut line = String::new();
     BufReader::new(stream)
@@ -333,6 +594,7 @@ mod tests {
             unread: 0,
             archived: false,
             locked,
+            writable: id != "canal",
         }
     }
 
@@ -349,13 +611,20 @@ mod tests {
 
     impl Source for Fake {
         fn chats(&self) -> Result<Vec<ChatRow>, String> {
-            Ok(vec![chat("abierto", false), chat("secreto", true)])
+            Ok(vec![
+                chat("abierto", false),
+                chat("secreto", true),
+                chat("canal", false),
+            ])
         }
         fn messages(&self, id: &str, _: usize) -> Result<Vec<MessageRow>, String> {
             Ok(vec![message(id)])
         }
         fn search(&self, _: &str, _: usize) -> Result<Vec<MessageRow>, String> {
             Ok(vec![message("abierto"), message("secreto")])
+        }
+        fn message(&self, chat: &str, id: &str) -> Result<Option<MessageRow>, String> {
+            Ok((id == "m").then(|| message(chat)))
         }
     }
 
@@ -367,12 +636,77 @@ mod tests {
                 label: "Yo".into(),
                 archive: "x".into(),
                 enabled,
+                connected: true,
             }],
         }
     }
 
+    fn fake(_: &Path) -> Result<Box<dyn Source>, String> {
+        Ok(Box::new(Fake))
+    }
+
     fn run(state: &State, request: Value) -> Result<Value, String> {
-        handle(state, &request, &|_| Ok(Box::new(Fake) as Box<dyn Source>))
+        handle(state, &request, &fake)
+    }
+
+    fn send(chat: &str) -> Value {
+        json!({"op": "send_message", "account": "1", "chat": chat, "text": "hola"})
+    }
+
+    #[test]
+    fn changes_are_checked_first() {
+        let s = state(false, true);
+        assert!(prepare(&s, &send("abierto"), &fake).is_ok());
+        assert!(prepare(&s, &send("secreto"), &fake).is_err());
+        assert!(prepare(&s, &send("canal"), &fake).is_err());
+        assert!(prepare(&s, &send("otro"), &fake).is_err());
+        assert!(prepare(&state(true, true), &send("abierto"), &fake).is_err());
+        assert!(prepare(&state(false, false), &send("abierto"), &fake).is_err());
+        let mut offline = state(false, true);
+        offline.accounts[0].connected = false;
+        assert!(prepare(&offline, &send("abierto"), &fake).is_err());
+        let react = json!({"op": "react", "account": "1", "chat": "abierto",
+                           "message": "no", "emoji": "\u{1F44D}"});
+        assert!(prepare(&s, &react, &fake).is_err());
+    }
+
+    #[test]
+    fn a_send_waits_for_the_owner() {
+        let hub = Arc::new(Hub::default());
+        hub.publish(state(false, true));
+        let owner = hub.clone();
+        let wake = move || {
+            let job = owner.next_job().unwrap();
+            assert!(job.change.asks());
+            job.reply.send(Err("Denegado".into())).unwrap();
+        };
+        let answer = change(&hub, &send("abierto"), &fake, &wake, CONFIRM_TIME);
+        assert_eq!(answer, Err("Denegado".into()));
+    }
+
+    #[test]
+    fn silence_sends_nothing() {
+        let hub = Hub::default();
+        hub.publish(state(false, true));
+        let answer = change(&hub, &send("abierto"), &fake, &|| {}, Duration::ZERO);
+        assert!(answer.is_err());
+        assert!(hub.next_job().unwrap().deadline <= Instant::now());
+    }
+
+    #[test]
+    fn sends_are_limited_each_minute() {
+        let hub = Hub::default();
+        let now = Instant::now();
+        for _ in 0..PER_MINUTE {
+            assert!(hub.count_send(now));
+        }
+        assert!(!hub.count_send(now));
+        assert!(hub.count_send(now + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn invisible_characters_are_written_out() {
+        assert_eq!(reveal("a\u{202E}b\nc"), "a[U+202E]b\nc");
     }
 
     #[test]
@@ -391,7 +725,7 @@ mod tests {
     fn locked_chats_never_show() {
         let s = state(false, true);
         let chats = run(&s, json!({"op": "list_chats", "account": "1"})).unwrap();
-        assert_eq!(chats.as_array().unwrap().len(), 1);
+        assert_eq!(chats.as_array().unwrap().len(), 2);
         let read = json!({"op": "read_messages", "account": "1", "chat": "secreto"});
         assert!(run(&s, read).is_err());
         let search = json!({"op": "search_messages", "account": "1", "query": "hola"});
@@ -400,15 +734,15 @@ mod tests {
 
     #[test]
     fn unknown_operations_are_refused() {
-        let send = json!({"op": "send_message", "account": "1"});
-        assert!(run(&state(false, true), send).is_err());
+        let other = json!({"op": "delete_chat", "account": "1"});
+        assert!(run(&state(false, true), other).is_err());
     }
 
     #[test]
     fn the_server_wants_its_token() {
         let dir = std::env::temp_dir().join(format!("zf-agent-{}", std::process::id()));
-        let shared = start(&dir, dir.join("agent.log")).unwrap();
-        *shared.lock().unwrap() = state(false, true);
+        let shared = listen(&dir, dir.join("agent.log"), Arc::new(|| {}), fake).unwrap();
+        shared.publish(state(false, true));
         assert!(request(&dir, json!({"op": "list_accounts"})).is_ok());
         let endpoint: Value =
             serde_json::from_slice(&std::fs::read(dir.join(ENDPOINT)).unwrap()).unwrap();
