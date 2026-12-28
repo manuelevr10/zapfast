@@ -40,7 +40,29 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             },
             gettext(locale, "Allow"),
         ),
-        Change::Draft { .. } => return,
+        Change::SendFile {
+            path,
+            size,
+            caption,
+            document,
+        } => {
+            let mut body = reveal(&path.display().to_string());
+            body.push_str(&format!("\n{} KB", size.div_ceil(1024)));
+            if *document {
+                body.push_str(&format!(" · {}", gettext(locale, "Document")));
+            }
+            if !caption.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&reveal(caption));
+            }
+            (
+                gettext(locale, "An AI agent wants to send a file"),
+                None,
+                body,
+                gettext(locale, "Send"),
+            )
+        }
+        Change::Draft { .. } | Change::Download { .. } => return,
     };
     let mut answer = None;
     let frame = egui::Frame::new()

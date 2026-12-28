@@ -11805,7 +11805,10 @@ impl App {
                 ));
                 ctx.request_repaint_after(Duration::from_secs(1));
             } else {
-                let result = self.agent_draft(&job);
+                let result = match job.change {
+                    crate::agent::Change::Draft { .. } => self.agent_draft(&job),
+                    _ => self.run_agent_change(&job),
+                };
                 let _ = job.reply.send(result);
             }
         }
@@ -11891,6 +11894,35 @@ impl App {
                     emoji: emoji.clone(),
                 });
                 Ok("Permitido: reacción enviada".into())
+            }
+            crate::agent::Change::SendFile {
+                path,
+                size,
+                caption,
+                document,
+            } => {
+                if std::fs::metadata(path).ok().map(|data| data.len()) != Some(*size) {
+                    return Err("El archivo cambió o ya no existe; no se envió".into());
+                }
+                account.backend.send(Command::SendFiles {
+                    chat,
+                    paths: vec![path.clone()],
+                    documents: *document,
+                    view_once: false,
+                    caption: (!caption.is_empty()).then(|| caption.clone()),
+                    mentions: Vec::new(),
+                    quoting: None,
+                });
+                Ok("Permitido: ZapFast está enviando el archivo".into())
+            }
+            crate::agent::Change::Download { message } => {
+                account.backend.send(Command::Download {
+                    manual: false,
+                    card: None,
+                    chat,
+                    message: message.clone(),
+                });
+                Ok("Descargando".into())
             }
             crate::agent::Change::Draft { .. } => Err("Un borrador no se envía".into()),
         }

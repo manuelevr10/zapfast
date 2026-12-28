@@ -53,6 +53,18 @@ fn tools() -> Value {
             &["account", "chat", "text"]
         ),
         tool(
+            "download_attachment",
+            "Descarga el adjunto de un mensaje (imagen, documento, audio o video) y devuelve la ruta del archivo en este PC",
+            json!({"account": s, "chat": s, "message": s}),
+            &["account", "chat", "message"]
+        ),
+        tool(
+            "send_file",
+            "Envía un archivo de este PC (ruta completa), con texto opcional. as_document lo manda sin comprimir. El usuario debe permitirlo en la ventana de ZapFast",
+            json!({"account": s, "chat": s, "path": s, "caption": s, "as_document": {"type": "boolean"}}),
+            &["account", "chat", "path"]
+        ),
+        tool(
             "react",
             "Reacciona a un mensaje con un emoji; vacío quita la reacción. El usuario debe permitirlo en ZapFast",
             json!({"account": s, "chat": s, "message": s, "emoji": s}),

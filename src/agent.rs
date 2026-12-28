@@ -29,6 +29,10 @@ pub const CONFIRM_TIME: Duration = Duration::from_secs(120);
 const MAX_TEXT: usize = 4000;
 /// Sends and reactions accepted in any minute.
 const PER_MINUTE: usize = 5;
+/// How long a download may take before the agent is told to ask again.
+const DOWNLOAD_TIME: Duration = Duration::from_secs(60);
+/// The largest file an agent may send.
+const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct AccountInfo {
@@ -108,12 +112,22 @@ pub enum Change {
         quoted: String,
         emoji: String,
     },
+    SendFile {
+        /// Resolved, so the confirmation names the file that is really read.
+        path: PathBuf,
+        size: u64,
+        caption: String,
+        /// Send the original bytes instead of a picture or video message.
+        document: bool,
+    },
+    /// Fetch a received attachment to this computer. Nobody else sees it.
+    Download { message: String },
 }
 
 impl Change {
     /// Whether the owner must allow it first.
     pub fn asks(&self) -> bool {
-        !matches!(self, Self::Draft { .. })
+        !matches!(self, Self::Draft { .. } | Self::Download { .. })
     }
 }
 
@@ -153,7 +167,16 @@ pub struct MessageRow {
     pub text: String,
 }
 
+/// A received message's file, and where it is once downloaded.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Attachment {
+    pub mime: String,
+    pub size: u64,
+    pub path: Option<PathBuf>,
+}
+
 pub trait Source {
+    fn attachment(&self, chat: &str, id: &str) -> Result<Option<Attachment>, String>;
     fn chats(&self) -> Result<Vec<ChatRow>, String>;
     fn messages(&self, chat: &str, limit: usize) -> Result<Vec<MessageRow>, String>;
     fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageRow>, String>;
@@ -179,7 +202,7 @@ const NOT_AVAILABLE: &str =
     "Cuenta no disponible. Actívala en ZapFast, en Ajustes: 'Let AI agents read this account'";
 
 fn is_change(op: &str) -> bool {
-    matches!(op, "draft_message" | "send_message" | "react")
+    matches!(op, "draft_message" | "send_message" | "send_file" | "react")
 }
 
 /// Checks a request that changes something and names what would happen.
@@ -233,6 +256,19 @@ fn prepare(
                 None => None,
             },
         },
+        "send_file" => {
+            let (path, size) = resolve_file(text(request, "path")?)?;
+            let caption = request["caption"].as_str().unwrap_or("").trim().to_owned();
+            if caption.chars().count() > MAX_TEXT {
+                return Err(format!("El texto supera los {MAX_TEXT} caracteres"));
+            }
+            Change::SendFile {
+                path,
+                size,
+                caption,
+                document: request["as_document"].as_bool().unwrap_or(false),
+            }
+        }
         "react" => {
             let message = text(request, "message")?;
             let emoji = request["emoji"].as_str().ok_or("Falta 'emoji'")?;
@@ -251,6 +287,95 @@ fn prepare(
         return Err("La cuenta no está conectada a WhatsApp".into());
     }
     Ok((account.clone(), chat, change))
+}
+
+/// The file an agent named, with links resolved, and its size.
+fn resolve_file(named: &str) -> Result<(PathBuf, u64), String> {
+    if !Path::new(named).is_absolute() {
+        return Err("'path' debe ser una ruta completa".into());
+    }
+    let resolved = std::fs::canonicalize(named).map_err(|_| "No encuentro ese archivo")?;
+    let data = std::fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    if !data.is_file() || data.len() == 0 {
+        return Err("La ruta no es un archivo con contenido".into());
+    }
+    if data.len() > MAX_FILE {
+        return Err("El archivo supera los 100 MiB".into());
+    }
+    // Windows resolves to the `\\?\C:\` form; show the usual one.
+    let plain = resolved
+        .to_str()
+        .and_then(|p| p.strip_prefix(r"\\?\"))
+        .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+        .map(PathBuf::from);
+    Ok((plain.unwrap_or(resolved), data.len()))
+}
+
+/// Returns a received attachment's file, asking the app to fetch it first
+/// when it is not on this computer yet.
+fn download(
+    hub: &Hub,
+    request: &Value,
+    open: &Open,
+    wake: &dyn Fn(),
+    patience: Duration,
+) -> Result<Value, String> {
+    let state = lock(&hub.state).clone();
+    if state.locked {
+        return Err("ZapFast está bloqueado".into());
+    }
+    let id = text(request, "account")?;
+    let account = state
+        .accounts
+        .iter()
+        .find(|a| a.enabled && a.id == id)
+        .ok_or(NOT_AVAILABLE)?;
+    let chat_id = text(request, "chat")?;
+    let message = text(request, "message")?;
+    let source = open(&account.archive)?;
+    let chat = source
+        .chats()?
+        .into_iter()
+        .find(|c| c.id == chat_id && !c.locked)
+        .ok_or("Chat no disponible")?;
+    let found = || -> Result<Attachment, String> {
+        source
+            .attachment(chat_id, message)?
+            .ok_or_else(|| "Ese mensaje no está en el chat o no tiene adjunto".to_string())
+    };
+    let ready = |a: &Attachment| a.path.as_ref().is_some_and(|p| p.is_file());
+    let attachment = found()?;
+    if ready(&attachment) {
+        return Ok(json!(attachment));
+    }
+    if !account.connected {
+        return Err("La cuenta no está conectada a WhatsApp".into());
+    }
+    let deadline = Instant::now() + patience;
+    let (reply, answer) = channel();
+    lock(&hub.jobs).push_back(Job {
+        account: account.id.clone(),
+        account_label: account.label.clone(),
+        chat: chat.id,
+        chat_name: chat.name,
+        change: Change::Download {
+            message: message.to_owned(),
+        },
+        deadline,
+        reply,
+    });
+    wake();
+    answer
+        .recv_timeout(patience)
+        .map_err(|_| "Sin respuesta en ZapFast; no se descargó".to_string())??;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let attachment = found()?;
+        if ready(&attachment) {
+            return Ok(json!(attachment));
+        }
+    }
+    Err("La descarga no terminó; revisa ZapFast o vuelve a pedirla".into())
 }
 
 /// Hands a change to the app and waits for its answer.
@@ -428,6 +553,17 @@ impl Source for Archive {
         Ok(found.into_iter().map(row).collect())
     }
 
+    fn attachment(&self, chat: &str, id: &str) -> Result<Option<Attachment>, String> {
+        let found = Archive::message(self, chat, id).map_err(|e| e.to_string())?;
+        Ok(found.and_then(|message| {
+            message.content.media().map(|media| Attachment {
+                mime: media.mime.clone(),
+                size: media.size,
+                path: media.path.clone(),
+            })
+        }))
+    }
+
     fn message(&self, chat: &str, id: &str) -> Result<Option<MessageRow>, String> {
         let found = Archive::message(self, chat, id).map_err(|e| e.to_string())?;
         Ok(found.map(row))
@@ -495,6 +631,8 @@ fn serve(
     let result = if request["token"].as_str() == Some(secret) {
         let result = if request["op"].as_str().is_some_and(is_change) {
             change(hub, &request, &open, wake.as_ref(), CONFIRM_TIME)
+        } else if request["op"] == "download_attachment" {
+            download(hub, &request, &open, wake.as_ref(), DOWNLOAD_TIME)
         } else {
             let state = lock(&hub.state).clone();
             handle(&state, &request, &open)
@@ -551,6 +689,8 @@ fn exchange(port: u16, request: &Value) -> Result<Value, String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(closed)?;
     let patience = if request["op"].as_str().is_some_and(is_change) {
         CONFIRM_TIME + TIMEOUT
+    } else if request["op"] == "download_attachment" {
+        DOWNLOAD_TIME + TIMEOUT
     } else {
         TIMEOUT
     };
@@ -623,6 +763,14 @@ mod tests {
         fn search(&self, _: &str, _: usize) -> Result<Vec<MessageRow>, String> {
             Ok(vec![message("abierto"), message("secreto")])
         }
+        fn attachment(&self, _: &str, id: &str) -> Result<Option<Attachment>, String> {
+            Ok((id == "m" || id == "local").then(|| Attachment {
+                mime: "image/jpeg".into(),
+                size: 1,
+                // Any file that exists stands for a downloaded one.
+                path: (id == "local").then(|| std::env::current_exe().unwrap()),
+            }))
+        }
         fn message(&self, chat: &str, id: &str) -> Result<Option<MessageRow>, String> {
             Ok((id == "m").then(|| message(chat)))
         }
@@ -668,6 +816,34 @@ mod tests {
         let react = json!({"op": "react", "account": "1", "chat": "abierto",
                            "message": "no", "emoji": "\u{1F44D}"});
         assert!(prepare(&s, &react, &fake).is_err());
+    }
+
+    #[test]
+    fn a_file_is_checked_and_asked_about() {
+        let s = state(false, true);
+        let file = |path: &Path| json!({"op": "send_file", "account": "1", "chat": "abierto", "path": path});
+        let me = std::env::current_exe().unwrap();
+        let (_, _, change) = prepare(&s, &file(&me), &fake).unwrap();
+        assert!(change.asks());
+        assert!(prepare(&s, &file(Path::new("relativo.txt")), &fake).is_err());
+        assert!(prepare(&s, &file(&std::env::temp_dir()), &fake).is_err());
+    }
+
+    #[test]
+    fn a_download_returns_the_file_or_queues_it() {
+        let hub = Arc::new(Hub::default());
+        hub.publish(state(false, true));
+        let ask = |id: &str| json!({"op": "download_attachment", "account": "1", "chat": "abierto", "message": id});
+        assert!(download(&hub, &ask("local"), &fake, &|| {}, Duration::ZERO).is_ok());
+        assert!(hub.next_job().is_none());
+        assert!(download(&hub, &ask("no"), &fake, &|| {}, Duration::ZERO).is_err());
+        let owner = hub.clone();
+        let wake = move || {
+            let job = owner.next_job().unwrap();
+            assert!(!job.change.asks());
+            job.reply.send(Ok(String::new())).unwrap();
+        };
+        assert!(download(&hub, &ask("m"), &fake, &wake, Duration::from_secs(1)).is_err());
     }
 
     #[test]
