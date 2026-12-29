@@ -822,11 +822,13 @@ mod tests {
     fn a_file_is_checked_and_asked_about() {
         let s = state(false, true);
         let file = |path: &Path| json!({"op": "send_file", "account": "1", "chat": "abierto", "path": path});
-        let me = std::env::current_exe().unwrap();
+        let me = std::env::temp_dir().join(format!("zf-agent-file-{}", std::process::id()));
+        std::fs::write(&me, "hola").unwrap();
         let (_, _, change) = prepare(&s, &file(&me), &fake).unwrap();
         assert!(change.asks());
         assert!(prepare(&s, &file(Path::new("relativo.txt")), &fake).is_err());
         assert!(prepare(&s, &file(&std::env::temp_dir()), &fake).is_err());
+        let _ = std::fs::remove_file(&me);
     }
 
     #[test]
