@@ -418,6 +418,10 @@ pub enum NotificationSound {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The key held while the wheel turns to change account.
+    pub account_switch_key: crate::account_switch::SwitchKey,
+    /// The animation shown on arriving at another account.
+    pub account_switch_animation: crate::account_switch::SwitchAnimation,
     /// [`SETTINGS_VERSION`] when written; missing, and so 0, in older files.
     #[serde(default)]
     pub version: u32,

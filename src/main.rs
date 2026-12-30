@@ -818,6 +818,8 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         windows_input::restore_at(_input);
 
+        self.app.account_switch_input(_input);
+
         #[cfg(feature = "demo")]
         self.demo_input(_ctx, _input);
     }

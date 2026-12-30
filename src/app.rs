@@ -1017,6 +1017,14 @@ pub struct App {
     pending_maximize: Option<PendingMaximize>,
     /// When the wheel last switched account.
     account_wheeled: Option<Instant>,
+    /// The switch key held down, and what it has done.
+    switch_hold: crate::account_switch::Hold,
+    /// The direction of a change of account not yet animated.
+    pub switched: Option<i8>,
+    /// Where each chat of the list was last drawn, for files dropped on one.
+    pub chat_rects: Vec<(egui::Rect, ChatId)>,
+    /// The chat of the list under files being dragged.
+    pub drop_row: Option<ChatId>,
     /// When the panel's light or dark style was last read.
     tray_colour_checked: Option<Instant>,
     /// Sleep and wake as the system reports them. Tests and demo runs get a
@@ -1911,6 +1919,10 @@ impl App {
             wants_focus: false,
             pending_maximize: None,
             account_wheeled: None,
+            switch_hold: Default::default(),
+            switched: None,
+            chat_rects: Vec::new(),
+            drop_row: None,
             tray_colour_checked: None,
             power: fastframe_power::Power::fixed(Default::default()),
             #[cfg(target_os = "linux")]
@@ -2098,6 +2110,26 @@ impl App {
         self.account_wheeled = Some(now);
         let id = self.accounts[next].id.clone();
         self.switch_account(&id);
+        // Round the end of the list, the wheel still says which way.
+        self.switched = Some(step.signum());
+    }
+
+    /// Takes the switch key and the wheel out of the frame's raw input.
+    pub fn account_switch_input(&mut self, input: &mut egui::RawInput) {
+        let can_switch = self.has_several_accounts()
+            && !self.app_lock.is_locked()
+            && !self.adding_account
+            && self.dialog.is_none()
+            && !self.show_update
+            && self.picker.is_none()
+            && self.reaction_target.is_none()
+            && self.recording.is_none()
+            && self.camera.is_none()
+            && self.image_preview.is_none();
+        let key = self.settings.account_switch_key;
+        if let Some(step) = self.switch_hold.filter(&mut input.events, key, can_switch) {
+            self.actions.push(Action::CycleAccount(step));
+        }
     }
 
     fn switch_account(&mut self, id: &AccountId) {
@@ -2112,6 +2144,8 @@ impl App {
             (self.adding_account && !self.is_linked()).then(|| self.account().id.clone());
         self.park_composer();
         self.clear_account_ui();
+        self.switched = Some(if index > self.active { 1 } else { -1 });
+        self.chat_rects.clear();
         self.active = index;
         self.adding_account = false;
         if let Some(abandoned) = abandoned {
@@ -13244,12 +13278,39 @@ impl App {
             let hovering = !input.raw.hovered_files.is_empty();
             (dropped, hovering)
         });
-        self.dropping = hovering && self.open_chat.is_some();
+        // A file can be dropped on a chat of the list, when nothing covers it.
+        let target = if (hovering || !dropped.is_empty())
+            && self.dialog.is_none()
+            && self.image_preview.is_none()
+        {
+            crate::account_switch::drag_pointer(ctx).and_then(|at| {
+                self.chat_rects
+                    .iter()
+                    .find(|(rect, _)| rect.contains(at))
+                    .map(|(_, id)| id.clone())
+            })
+        } else {
+            None
+        };
+        self.drop_row = target.clone().filter(|_| hovering);
+        self.dropping = hovering && (self.open_chat.is_some() || self.drop_row.is_some());
+        if hovering {
+            // No pointer events arrive during a drag to ask for a frame.
+            ctx.request_repaint();
+        }
         let frame = ctx.cumulative_frame_nr();
         let drop_id = egui::Id::unique("dropped-files-input-frame");
         let already_staged = ctx.data(|data| data.get_temp::<u64>(drop_id) == Some(frame));
         if !dropped.is_empty() && !already_staged {
             ctx.data_mut(|data| data.insert_temp(drop_id, frame));
+            if let Some(chat) = target {
+                self.open_chat(chat.clone());
+                // A chat that would not open must not send the files to the
+                // one that was open before.
+                if self.open_chat.as_ref() != Some(&chat) {
+                    return;
+                }
+            }
             self.stage_clipboard(ctx, ClipboardPaste::Files(dropped));
         }
         // A text paste reads the clipboard too, and finding no file or
@@ -18695,6 +18756,26 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(passes, 2);
         assert_eq!(app.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_file_dropped_on_no_listed_chat_goes_to_the_open_one() {
+        let (mut app, ctx) = clipboard_app();
+        let open = app.open_chat.clone();
+        app.chat_rects = vec![(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+            "someone else".into(),
+        )];
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(500.0, 500.0))],
+                ..Default::default()
+            },
+            |ui| app.take_drops_and_pastes(ui.ctx()),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.open_chat, open);
+        assert_eq!(app.drop_row, None);
     }
 
     #[test]

@@ -4150,3 +4150,30 @@ msgstr "Desde"
 
 msgid "To"
 msgstr "Para"
+
+msgid "Switch account with the wheel"
+msgstr "Cambiar de cuenta con la rueda"
+
+msgid "Hold this key and turn the mouse wheel, anywhere in the window."
+msgstr "Mantén esta tecla y gira la rueda del mouse, en cualquier parte de la ventana."
+
+msgid "Account change animation"
+msgstr "Animación al cambiar de cuenta"
+
+msgid "No animation"
+msgstr "Sin animación"
+
+msgid "Slide"
+msgstr "Deslizar"
+
+msgid "Fade"
+msgstr "Fundido"
+
+msgid "Tab"
+msgstr "Tab"
+
+msgid "Alt"
+msgstr "Alt"
+
+msgid "Shift"
+msgstr "Shift"

@@ -1852,6 +1852,23 @@ fn person_row(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Remembers where a chat is listed, and rings it while files are over it.
+fn note_drop_rect(app: &mut App, ui: &egui::Ui, rect: Rect, chat: &Chat) {
+    let seen = rect.intersect(ui.clip_rect());
+    if !seen.is_positive() {
+        return;
+    }
+    app.chat_rects.push((seen, chat.id.clone()));
+    if app.drop_row.as_ref() == Some(&chat.id) {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            egui::CornerRadius::same(theme::RADIUS),
+            egui::Stroke::new(2.0, app.palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     let palette = app.palette;
     let locale = app.locale;
@@ -1871,6 +1888,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         Sense::click(),
     );
     theme::reveal_focus(&response);
+    note_drop_rect(app, ui, rect, chat);
     // The preview area and the whole last message, when the row cuts it short.
     let mut full_preview: Option<(Rect, String, String)> = None;
     response.widget_info(|| {
@@ -2499,6 +2517,7 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> e
     if reveal {
         theme::reveal_focus_in(ui, &response);
     }
+    note_drop_rect(app, ui, rect, chat);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,

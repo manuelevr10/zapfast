@@ -449,6 +449,19 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
     appearance.row(translated(locale, "Language"), "", language_picker);
+    appearance.row(
+        translated(locale, "Switch account with the wheel"),
+        translated(
+            locale,
+            "Hold this key and turn the mouse wheel, anywhere in the window.",
+        ),
+        switch_key_picker,
+    );
+    appearance.row(
+        translated(locale, "Account change animation"),
+        "",
+        switch_animation_picker,
+    );
     // macOS keeps its own traffic lights over ZapFast's headers.
     if cfg!(any(windows, target_os = "linux")) {
         appearance.row(
@@ -1244,6 +1257,46 @@ fn font_picker(ui: &mut egui::Ui, app: &mut App) {
             for choice in FontChoice::ALL {
                 if theme_option(ui, &palette, &label(choice), selected == choice) {
                     app.actions.push(Action::SetFont(choice));
+                }
+            }
+        });
+    theme::reveal_focus(&response.response);
+}
+
+fn switch_key_picker(ui: &mut egui::Ui, app: &mut App) {
+    use crate::account_switch::SwitchKey;
+    let palette = app.palette;
+    let locale = app.locale;
+    let selected = app.settings.account_switch_key;
+    let label = |choice: SwitchKey| crate::i18n::gettext(locale, choice.label()).into_owned();
+    let response = egui::ComboBox::from_id_salt("account_switch_key")
+        .selected_text(label(selected))
+        .width(200.0_f32.min(ui.available_width()))
+        .show_ui(ui, |ui| {
+            for choice in SwitchKey::ALL {
+                if theme_option(ui, &palette, &label(choice), selected == choice) {
+                    app.settings.account_switch_key = choice;
+                    app.mark_settings_dirty();
+                }
+            }
+        });
+    theme::reveal_focus(&response.response);
+}
+
+fn switch_animation_picker(ui: &mut egui::Ui, app: &mut App) {
+    use crate::account_switch::SwitchAnimation;
+    let palette = app.palette;
+    let locale = app.locale;
+    let selected = app.settings.account_switch_animation;
+    let label = |choice: SwitchAnimation| crate::i18n::gettext(locale, choice.label()).into_owned();
+    let response = egui::ComboBox::from_id_salt("account_switch_animation")
+        .selected_text(label(selected))
+        .width(200.0_f32.min(ui.available_width()))
+        .show_ui(ui, |ui| {
+            for choice in SwitchAnimation::ALL {
+                if theme_option(ui, &palette, &label(choice), selected == choice) {
+                    app.settings.account_switch_animation = choice;
+                    app.mark_settings_dirty();
                 }
             }
         });

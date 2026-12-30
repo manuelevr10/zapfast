@@ -31,4 +31,4 @@ jobs:
           retention-days: 7
       - name: Test agent access
         run: |
-          cargo test --locked --target x86_64-pc-windows-msvc --lib agent::
+          cargo test --locked --target x86_64-pc-windows-msvc --lib -- agent:: account_switch:: dropped

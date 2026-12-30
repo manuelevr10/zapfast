@@ -65,6 +65,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     keys::handle(app, ctx);
     history_buttons(app, ctx);
+    let switched = app.switched.take();
+    crate::account_switch::animate(ui, app.settings.account_switch_animation, switched);
+    app.chat_rects.clear();
     let main_navigation = app.is_linked()
         && app.chat_view()
         && app.dialog.is_none()
@@ -556,7 +559,10 @@ fn drop_target(app: &mut App, ctx: &egui::Context) {
     }
     let palette = app.palette;
     let name = app
-        .current_chat()
+        .drop_row
+        .as_deref()
+        .and_then(|id| app.chat(id))
+        .or_else(|| app.current_chat())
         .map(|chat| app.chat_title(chat))
         .unwrap_or_default();
     egui::Area::new(egui::Id::unique("drop-target"))

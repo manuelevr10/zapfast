@@ -2,6 +2,7 @@
 
 pub mod a11y;
 pub mod account;
+pub mod account_switch;
 pub mod agent;
 pub mod animation;
 pub mod announcer;
