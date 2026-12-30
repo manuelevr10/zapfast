@@ -569,6 +569,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
+            account_switch_key: Default::default(),
+            account_switch_animation: Default::default(),
             theme: ThemeChoice::System,
             messages_theme: false,
             font: FontChoice::System,
